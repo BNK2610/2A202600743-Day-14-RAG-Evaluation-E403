@@ -50,12 +50,11 @@ class QAPair:
         retrieved_contexts: List of retrieved chunks (ORDER = retriever rank).
                             Used by the retrieval-side metrics (Task 2b).
     """
-    # TODO: define fields
-    # Hints:
-    #   context: str = ""
-    #   metadata: dict = field(default_factory=dict)
-    #   retrieved_contexts: list = field(default_factory=list)
-    pass
+    question: str
+    expected_answer: str
+    context: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    retrieved_contexts: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -86,12 +85,15 @@ class EvalResult:
                         (Both stay None unless retrieved chunks are supplied;
                          they are NOT part of overall_score().)
     """
-    # TODO: define fields
-    # Hints:
-    #   failure_type: str | None = None
-    #   context_precision: float | None = None
-    #   context_recall: float | None = None
-    pass
+    qa_pair: QAPair
+    actual_answer: str
+    faithfulness: float
+    relevance: float
+    completeness: float
+    passed: bool
+    failure_type: str | None = None
+    context_precision: float | None = None
+    context_recall: float | None = None
 
     def overall_score(self) -> float:
         """Compute the average of faithfulness, relevance, and completeness.
@@ -101,7 +103,7 @@ class EvalResult:
 
         TODO: Return mean of the three metric scores
         """
-        raise NotImplementedError
+        return (self.faithfulness + self.relevance + self.completeness) / 3.0
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +139,11 @@ def _tokenize(text: str) -> set[str]:
     return {t for t in tokens if t not in STOPWORDS}
 
 
+def _clamp(score: float) -> float:
+    """Clamp metric scores to the closed interval [0.0, 1.0]."""
+    return max(0.0, min(1.0, score))
+
+
 class RAGASEvaluator:
     """
     Evaluates RAG pipeline outputs using RAGAS-inspired heuristics.
@@ -158,8 +165,11 @@ class RAGASEvaluator:
         Returns:
             float in [0.0, 1.0] — 1.0 = fully grounded in context.
         """
-        # TODO
-        raise NotImplementedError("Implement evaluate_faithfulness")
+        answer_tokens = _tokenize(answer)
+        if not answer_tokens:
+            return 1.0
+        context_tokens = _tokenize(context)
+        return _clamp(len(answer_tokens & context_tokens) / len(answer_tokens))
 
     def evaluate_relevance(self, answer: str, question: str) -> float:
         """
@@ -172,8 +182,11 @@ class RAGASEvaluator:
         Returns:
             float in [0.0, 1.0]
         """
-        # TODO
-        raise NotImplementedError("Implement evaluate_relevance")
+        question_tokens = _tokenize(question)
+        if not question_tokens:
+            return 1.0
+        answer_tokens = _tokenize(answer)
+        return _clamp(len(answer_tokens & question_tokens) / len(question_tokens))
 
     def evaluate_completeness(self, answer: str, expected: str) -> float:
         """
@@ -186,8 +199,11 @@ class RAGASEvaluator:
         Returns:
             float in [0.0, 1.0]
         """
-        # TODO
-        raise NotImplementedError("Implement evaluate_completeness")
+        expected_tokens = _tokenize(expected)
+        if not expected_tokens:
+            return 1.0
+        answer_tokens = _tokenize(answer)
+        return _clamp(len(answer_tokens & expected_tokens) / len(expected_tokens))
 
     # -----------------------------------------------------------------------
     # Task 2b — Retrieval-side metrics (evaluate the GET-CONTEXT step)
@@ -208,8 +224,13 @@ class RAGASEvaluator:
 
         Low recall => retriever missed evidence the answer needs.
         """
-        # TODO
-        raise NotImplementedError("Implement evaluate_context_recall")
+        expected_tokens = _tokenize(expected)
+        if not expected_tokens:
+            return 1.0
+        union_tokens: set[str] = set()
+        for chunk in contexts:
+            union_tokens.update(_tokenize(chunk))
+        return _clamp(len(expected_tokens & union_tokens) / len(expected_tokens))
 
     def evaluate_context_precision(
         self,
@@ -229,8 +250,29 @@ class RAGASEvaluator:
         Return 1.0 if expected empty; 0.0 if no chunks or none relevant.
         Reordering relevant chunks earlier (reranking) raises this score.
         """
-        # TODO
-        raise NotImplementedError("Implement evaluate_context_precision")
+        expected_tokens = _tokenize(expected)
+        if not expected_tokens:
+            return 1.0
+        if not contexts:
+            return 0.0
+
+        relevance_flags: list[bool] = []
+        for chunk in contexts:
+            chunk_tokens = _tokenize(chunk)
+            coverage = len(chunk_tokens & expected_tokens) / len(expected_tokens)
+            relevance_flags.append(coverage >= relevance_threshold)
+
+        relevant_total = sum(relevance_flags)
+        if relevant_total == 0:
+            return 0.0
+
+        relevant_seen = 0
+        precision_sum = 0.0
+        for idx, is_relevant in enumerate(relevance_flags, start=1):
+            if is_relevant:
+                relevant_seen += 1
+                precision_sum += relevant_seen / idx
+        return _clamp(precision_sum / relevant_total)
 
     def run_full_eval(
         self,
@@ -253,8 +295,36 @@ class RAGASEvaluator:
         Returns:
             EvalResult with all fields populated.
         """
-        # TODO
-        raise NotImplementedError("Implement run_full_eval")
+        faithfulness = self.evaluate_faithfulness(answer, context)
+        relevance = self.evaluate_relevance(answer, question)
+        completeness = self.evaluate_completeness(answer, expected)
+        passed = faithfulness >= 0.5 and relevance >= 0.5 and completeness >= 0.5
+
+        failure_type: str | None = None
+        if not passed:
+            if faithfulness < 0.3:
+                failure_type = "hallucination"
+            elif relevance < 0.3:
+                failure_type = "irrelevant"
+            elif completeness < 0.3:
+                failure_type = "incomplete"
+            else:
+                failure_type = "off_topic"
+
+        qa_pair = QAPair(
+            question=question,
+            expected_answer=expected,
+            context=context,
+        )
+        return EvalResult(
+            qa_pair=qa_pair,
+            actual_answer=answer,
+            faithfulness=faithfulness,
+            relevance=relevance,
+            completeness=completeness,
+            passed=passed,
+            failure_type=failure_type,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -271,8 +341,12 @@ def rerank_by_overlap(contexts: list[str], query: str) -> list[str]:
     Hint: sorted(contexts, key=lambda c: len(_tokenize(c) & _tokenize(query)),
                  reverse=True)
     """
-    # TODO (Exercise 3.5): implement the reranker
-    raise NotImplementedError("Implement rerank_by_overlap")
+    query_tokens = _tokenize(query)
+    return sorted(
+        contexts,
+        key=lambda chunk: (len(_tokenize(chunk) & query_tokens), -len(_tokenize(chunk))),
+        reverse=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -297,8 +371,7 @@ class LLMJudge:
     """
 
     def __init__(self, judge_llm_fn: Callable[[str], str]) -> None:
-        # TODO: store judge_llm_fn
-        pass
+        self.judge_llm_fn = judge_llm_fn
 
     def score_response(
         self,
@@ -330,8 +403,35 @@ class LLMJudge:
                 "reasoning": str,               # raw LLM explanation
             }
         """
-        # TODO
-        raise NotImplementedError("Implement score_response")
+        import json
+
+        rubric_lines = "\n".join(
+            f"- {criterion}: {description}"
+            for criterion, description in rubric.items()
+        )
+        prompt = (
+            "You are an impartial evaluation judge. Score the answer from 0 to 1 "
+            "for each rubric criterion and return JSON only.\n\n"
+            f"Question:\n{question}\n\n"
+            f"Answer:\n{answer}\n\n"
+            f"Rubric:\n{rubric_lines}\n"
+        )
+        raw_response = self.judge_llm_fn(prompt)
+
+        try:
+            parsed = json.loads(raw_response)
+            if "scores" in parsed and isinstance(parsed["scores"], dict):
+                raw_scores = parsed["scores"]
+            else:
+                raw_scores = parsed
+            scores = {
+                criterion: _clamp(float(raw_scores.get(criterion, 0.5)))
+                for criterion in rubric
+            }
+        except (TypeError, ValueError, json.JSONDecodeError):
+            scores = {criterion: 0.5 for criterion in rubric}
+
+        return {"scores": scores, "reasoning": raw_response}
 
     def detect_bias(self, scores_batch: list[dict[str, Any]]) -> dict[str, Any]:
         """
@@ -352,8 +452,41 @@ class LLMJudge:
                 "severity_bias":   bool,
             }
         """
-        # TODO
-        raise NotImplementedError("Implement detect_bias")
+        all_scores: list[float] = []
+        first_scores: list[float] = []
+        later_scores: list[float] = []
+
+        for item in scores_batch:
+            scores = item.get("scores", {})
+            if isinstance(scores, dict):
+                numeric_scores = [
+                    float(value)
+                    for value in scores.values()
+                    if isinstance(value, (int, float))
+                ]
+                all_scores.extend(numeric_scores)
+
+            position = item.get("position")
+            avg = sum(numeric_scores) / len(numeric_scores) if numeric_scores else None
+            if avg is not None:
+                if position in (0, 1, "first", "A"):
+                    first_scores.append(avg)
+                elif position is not None:
+                    later_scores.append(avg)
+
+        avg_all = sum(all_scores) / len(all_scores) if all_scores else 0.0
+        positional_bias = False
+        if first_scores and later_scores:
+            positional_bias = (
+                sum(first_scores) / len(first_scores)
+                > sum(later_scores) / len(later_scores) + 0.1
+            )
+
+        return {
+            "positional_bias": positional_bias,
+            "leniency_bias": avg_all > 0.8,
+            "severity_bias": bool(all_scores) and avg_all < 0.3,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -388,8 +521,27 @@ class BenchmarkRunner:
         Returns:
             List of EvalResult, one per qa_pair.
         """
-        # TODO: for each pair, call agent_fn(pair.question), then evaluator.run_full_eval
-        raise NotImplementedError("Implement BenchmarkRunner.run")
+        results: list[EvalResult] = []
+        for pair in qa_pairs:
+            answer = agent_fn(pair.question)
+            result = evaluator.run_full_eval(
+                answer=answer,
+                question=pair.question,
+                context=pair.context,
+                expected=pair.expected_answer,
+            )
+            result.qa_pair = pair
+            if pair.retrieved_contexts:
+                result.context_recall = evaluator.evaluate_context_recall(
+                    pair.retrieved_contexts,
+                    pair.expected_answer,
+                )
+                result.context_precision = evaluator.evaluate_context_precision(
+                    pair.retrieved_contexts,
+                    pair.expected_answer,
+                )
+            results.append(result)
+        return results
 
     def generate_report(self, results: list[EvalResult]) -> dict[str, Any]:
         """
@@ -406,8 +558,33 @@ class BenchmarkRunner:
                 "failure_types":    dict[str, int],  # type → count
             }
         """
-        # TODO
-        raise NotImplementedError("Implement generate_report")
+        total = len(results)
+        if total == 0:
+            return {
+                "total": 0,
+                "passed": 0,
+                "pass_rate": 0.0,
+                "avg_faithfulness": 0.0,
+                "avg_relevance": 0.0,
+                "avg_completeness": 0.0,
+                "failure_types": {},
+            }
+
+        passed = sum(1 for result in results if result.passed)
+        failure_types: dict[str, int] = {}
+        for result in results:
+            if result.failure_type:
+                failure_types[result.failure_type] = failure_types.get(result.failure_type, 0) + 1
+
+        return {
+            "total": total,
+            "passed": passed,
+            "pass_rate": passed / total,
+            "avg_faithfulness": sum(r.faithfulness for r in results) / total,
+            "avg_relevance": sum(r.relevance for r in results) / total,
+            "avg_completeness": sum(r.completeness for r in results) / total,
+            "failure_types": failure_types,
+        }
 
     def run_regression(self, new_results: list, baseline_results: list) -> dict:
         """Compare new evaluation results against a baseline.
@@ -431,7 +608,30 @@ class BenchmarkRunner:
 
         TODO: Compute avg per metric, compare, list regressions, set passed flag
         """
-        raise NotImplementedError
+        def avg(results: list[EvalResult], metric: str) -> float:
+            if not results:
+                return 0.0
+            return sum(float(getattr(result, metric)) for result in results) / len(results)
+
+        metrics = ("faithfulness", "relevance", "completeness")
+        new_avgs = {metric: avg(new_results, metric) for metric in metrics}
+        baseline_avgs = {metric: avg(baseline_results, metric) for metric in metrics}
+        regressions = [
+            metric
+            for metric in metrics
+            if baseline_avgs[metric] - new_avgs[metric] > 0.05
+        ]
+
+        return {
+            "new_avg_faithfulness": new_avgs["faithfulness"],
+            "new_avg_relevance": new_avgs["relevance"],
+            "new_avg_completeness": new_avgs["completeness"],
+            "baseline_avg_faithfulness": baseline_avgs["faithfulness"],
+            "baseline_avg_relevance": baseline_avgs["relevance"],
+            "baseline_avg_completeness": baseline_avgs["completeness"],
+            "regressions": regressions,
+            "passed": len(regressions) == 0,
+        }
 
     def identify_failures(
         self,
@@ -448,8 +648,15 @@ class BenchmarkRunner:
         Returns:
             List of failing EvalResults.
         """
-        # TODO
-        raise NotImplementedError("Implement identify_failures")
+        return [
+            result
+            for result in results
+            if (
+                result.faithfulness < threshold
+                or result.relevance < threshold
+                or result.completeness < threshold
+            )
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -483,8 +690,11 @@ class FailureAnalyzer:
             dict mapping failure_type → count.
             Example: {"hallucination": 3, "irrelevant": 2, "incomplete": 5}
         """
-        # TODO
-        raise NotImplementedError("Implement categorize_failures")
+        categories: dict[str, int] = {}
+        for failure in failures:
+            failure_type = failure.failure_type or "unknown"
+            categories[failure_type] = categories.get(failure_type, 0) + 1
+        return categories
 
     def find_root_cause(self, failure: EvalResult) -> str:
         """
@@ -496,8 +706,21 @@ class FailureAnalyzer:
             "Answer is missing key information — increase context window or improve generation"
             "Multiple issues detected — review full pipeline"
         """
-        # TODO: compare faithfulness, relevance, completeness, return appropriate string
-        raise NotImplementedError("Implement find_root_cause")
+        scores = {
+            "faithfulness": failure.faithfulness,
+            "relevance": failure.relevance,
+            "completeness": failure.completeness,
+        }
+        sorted_scores = sorted(scores.items(), key=lambda item: item[1])
+        if len(sorted_scores) >= 2 and sorted_scores[1][1] - sorted_scores[0][1] < 0.05:
+            return "Multiple issues detected - review full pipeline"
+
+        lowest = sorted_scores[0][0]
+        if lowest == "faithfulness":
+            return "Context is missing or irrelevant - improve retrieval"
+        if lowest == "relevance":
+            return "Answer does not address the question - improve prompt clarity"
+        return "Answer is missing key information - increase context window or improve generation"
 
     def generate_improvement_log(self, failures: list, suggestions: list[str]) -> str:
         """Generate a Markdown table logging failures and improvement actions.
@@ -516,7 +739,18 @@ class FailureAnalyzer:
 
         TODO: Build markdown table with failure details + matched suggestions
         """
-        raise NotImplementedError
+        lines = [
+            "| Failure ID | Type | Root Cause | Suggested Fix | Status |",
+            "|------------|------|------------|---------------|--------|",
+        ]
+        for idx, failure in enumerate(failures, start=1):
+            suggested_fix = suggestions[idx - 1] if idx - 1 < len(suggestions) else "Review and add targeted fix"
+            root_cause = self.find_root_cause(failure)
+            failure_type = failure.failure_type or "unknown"
+            lines.append(
+                f"| F{idx:03d} | {failure_type} | {root_cause} | {suggested_fix} | Open |"
+            )
+        return "\n".join(lines)
 
     def generate_improvement_suggestions(
         self, failures: list[EvalResult]
@@ -534,8 +768,39 @@ class FailureAnalyzer:
         Returns:
             List of at least 3 suggestion strings (or fewer if failures is empty).
         """
-        # TODO: analyze categorized failures and return suggestions
-        raise NotImplementedError("Implement generate_improvement_suggestions")
+        if not failures:
+            return []
+
+        categories = self.categorize_failures(failures)
+        suggestions: list[str] = []
+        if categories.get("hallucination", 0) > 0:
+            suggestions.append("Add citation and grounding checks so unsupported claims are filtered before returning answers")
+        if categories.get("irrelevant", 0) > 0 or categories.get("off_topic", 0) > 0:
+            suggestions.append("Tighten the system prompt to answer only the user question and refuse out-of-scope requests")
+        if categories.get("incomplete", 0) > 0:
+            suggestions.append("Increase chunk coverage and add few-shot examples that show complete multi-detail answers")
+
+        low_faithfulness = sum(1 for f in failures if f.faithfulness < 0.5)
+        low_relevance = sum(1 for f in failures if f.relevance < 0.5)
+        low_completeness = sum(1 for f in failures if f.completeness < 0.5)
+        if low_faithfulness >= max(low_relevance, low_completeness):
+            suggestions.append("Improve retrieval with hybrid search, metadata filters, and reranking before generation")
+        if low_completeness >= max(low_faithfulness, low_relevance):
+            suggestions.append("Expand context window or retrieve more chunks for questions requiring multiple facts")
+        if low_relevance >= max(low_faithfulness, low_completeness):
+            suggestions.append("Add query classification so event, scholarship, and research questions route to the right documents")
+
+        defaults = [
+            "Track recurring failures in the golden dataset and rerun regression tests before each release",
+            "Add adversarial cases that require the assistant to say when information is not in the UET corpus",
+            "Calibrate automatic scores against a small human-reviewed sample each sprint",
+        ]
+        for suggestion in defaults:
+            if len(suggestions) >= 3:
+                break
+            suggestions.append(suggestion)
+
+        return suggestions
 
 
 # ---------------------------------------------------------------------------
